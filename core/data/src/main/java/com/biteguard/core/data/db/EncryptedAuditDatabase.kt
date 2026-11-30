@@ -2,10 +2,13 @@ package com.biteguard.core.data.db
 
 import android.content.ContentValues
 import android.content.Context
-import android.database.sqlite.SQLiteDatabase
+import android.database.Cursor
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
+import com.biteguard.core.data.BuildConfig
 import com.biteguard.core.model.AuditVerdict
 import com.biteguard.core.model.FlaggedIngredient
 import com.biteguard.core.model.SafetyLevel
@@ -13,33 +16,34 @@ import com.biteguard.core.model.Severity
 import com.biteguard.core.model.TelemetryEvent
 import com.biteguard.core.model.UserFeedback
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import net.zetetic.database.sqlcipher.SQLiteDatabase
 import java.io.File
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.security.UnrecoverableKeyException
 import java.time.Instant
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * FR-05 & FR-06: On-device Encrypted Audit Log & Telemetry Database.
- * Uses SQLCipher (net.zetetic.database.sqlcipher) backed by an Android Keystore AES-256-GCM key,
- * with automatic fallback to standard Android SQLite in unit test / robolectric environments
- * where native libsqlcipher.so is not loaded.
+ * FR-05 & FR-06: On-device Encrypted Audit Log & Telemetry Database contract.
  */
 interface AuditLogDataSource {
     val historyFlow: Flow<List<AuditVerdict>>
@@ -53,6 +57,33 @@ interface AuditLogDataSource {
     suspend fun markTelemetrySynced(ids: List<String>)
 }
 
+/**
+ * Observable security lifecycle state of the encrypted audit database.
+ */
+sealed interface DatabaseSecurityState {
+    data object Uninitialized : DatabaseSecurityState
+    data object EncryptedReady : DatabaseSecurityState
+    data class ResetAfterKeyLoss(val reason: String) : DatabaseSecurityState
+    data class LockedError(val message: String) : DatabaseSecurityState
+}
+
+/**
+ * Thrown when Android Keystore experiences a temporary failure (e.g., TEE busy, binder timeout).
+ * Callers must NEVER overwrite the stored passphrase or delete the database on this error.
+ */
+class TransientKeystoreException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
+/**
+ * Thrown when the hardware-backed master key is cryptographically lost or permanently invalidated
+ * (e.g., `AEADBadTagException`, `KeyPermanentlyInvalidatedException`, or restored prefs without key).
+ */
+class PermanentKeystoreInvalidationException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
+/**
+ * Fail-closed exception thrown when the encrypted database cannot be opened securely.
+ */
+class EncryptedDatabaseException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
 @Serializable
 internal data class SerializableFlaggedIngredient(
     val name: String,
@@ -60,15 +91,240 @@ internal data class SerializableFlaggedIngredient(
     val severity: String
 )
 
-class EncryptedAuditDatabase(
-    private val context: Context,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+/**
+ * Internal seam for Keystore-backed passphrase management so transient vs. permanent Keystore
+ * failures and passphrase zeroing can be verified deterministically in JVM unit tests.
+ */
+internal interface DatabaseKeyManager {
+    fun getOrCreatePassphrase(): ByteArray
+    fun rotatePassphrase(): ByteArray
+}
+
+internal class AndroidKeystoreDatabaseKeyManager(
+    private val context: Context
+) : DatabaseKeyManager {
+
+    private val prefs by lazy {
+        context.getSharedPreferences(KEYSTORE_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    override fun getOrCreatePassphrase(): ByteArray {
+        val keyStore = loadAndroidKeyStore()
+        val existingCiphertext = prefs.getString(KEY_ENC_PASSPHRASE, null)
+        val existingIv = prefs.getString(KEY_ENC_IV, null)
+        val hasStoredPassphrase = existingCiphertext != null && existingIv != null
+
+        val aliasExists = try {
+            keyStore.containsAlias(MASTER_KEY_ALIAS)
+        } catch (t: Throwable) {
+            throw TransientKeystoreException("Failed to query AndroidKeyStore alias", t)
+        }
+
+        if (hasStoredPassphrase && !aliasExists) {
+            throw PermanentKeystoreInvalidationException(
+                "Encrypted passphrase exists in SharedPreferences, but AndroidKeyStore master key is missing."
+            )
+        }
+
+        val secretKey = if (aliasExists) {
+            getMasterKey(keyStore)
+        } else {
+            generateMasterKey()
+        }
+
+        if (!hasStoredPassphrase) {
+            return generateAndStoreNewPassphrase(secretKey)
+        }
+
+        return try {
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            val ivBytes = Base64.decode(existingIv, Base64.NO_WRAP)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, ivBytes))
+            cipher.doFinal(Base64.decode(existingCiphertext, Base64.NO_WRAP))
+        } catch (e: AEADBadTagException) {
+            throw PermanentKeystoreInvalidationException("Stored DB passphrase failed GCM authentication tag check", e)
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            throw PermanentKeystoreInvalidationException("AndroidKeyStore master key was permanently invalidated", e)
+        } catch (e: InvalidKeyException) {
+            throw PermanentKeystoreInvalidationException("AndroidKeyStore master key is no longer valid", e)
+        } catch (e: IllegalArgumentException) {
+            throw PermanentKeystoreInvalidationException("Stored DB passphrase encoding is corrupted", e)
+        } catch (t: Throwable) {
+            throw TransientKeystoreException("Transient AndroidKeyStore decryption failure", t)
+        }
+    }
+
+    override fun rotatePassphrase(): ByteArray {
+        val keyStore = loadAndroidKeyStore()
+        runCatching {
+            if (keyStore.containsAlias(MASTER_KEY_ALIAS)) {
+                keyStore.deleteEntry(MASTER_KEY_ALIAS)
+            }
+        }
+        val freshKey = generateMasterKey()
+        return generateAndStoreNewPassphrase(freshKey)
+    }
+
+    private fun loadAndroidKeyStore(): KeyStore = try {
+        KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+    } catch (t: Throwable) {
+        throw TransientKeystoreException("Unable to load AndroidKeyStore", t)
+    }
+
+    private fun getMasterKey(keyStore: KeyStore): SecretKey = try {
+        (keyStore.getKey(MASTER_KEY_ALIAS, null) as? SecretKey)
+            ?: throw PermanentKeystoreInvalidationException("AndroidKeyStore entry is null or not a SecretKey")
+    } catch (e: UnrecoverableKeyException) {
+        throw PermanentKeystoreInvalidationException("AndroidKeyStore master key is unrecoverable", e)
+    } catch (e: PermanentKeystoreInvalidationException) {
+        throw e
+    } catch (t: Throwable) {
+        throw TransientKeystoreException("Transient failure retrieving AndroidKeyStore master key", t)
+    }
+
+    private fun generateMasterKey(): SecretKey = try {
+        val keyGenerator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            ANDROID_KEYSTORE
+        )
+        keyGenerator.init(
+            KeyGenParameterSpec.Builder(
+                MASTER_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        keyGenerator.generateKey()
+    } catch (t: Throwable) {
+        throw TransientKeystoreException("Failed to generate AndroidKeyStore master key", t)
+    }
+
+    private fun generateAndStoreNewPassphrase(secretKey: SecretKey): ByteArray {
+        val rawPassphrase = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        try {
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            val encrypted = cipher.doFinal(rawPassphrase)
+            val saved = prefs.edit()
+                .putString(KEY_ENC_PASSPHRASE, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .putString(KEY_ENC_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                .commit()
+            if (!saved) {
+                rawPassphrase.fill(0)
+                throw TransientKeystoreException("Failed to persist encrypted database passphrase")
+            }
+            return rawPassphrase
+        } catch (e: TransientKeystoreException) {
+            throw e
+        } catch (t: Throwable) {
+            rawPassphrase.fill(0)
+            throw TransientKeystoreException("Failed to wrap database passphrase with AndroidKeyStore", t)
+        }
+    }
+
+    private companion object {
+        const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        const val KEYSTORE_PREFS_NAME = "biteguard_keystore_prefs"
+        const val MASTER_KEY_ALIAS = "biteguard_db_master_key"
+        const val KEY_ENC_PASSPHRASE = "enc_db_passphrase"
+        const val KEY_ENC_IV = "enc_db_iv"
+        const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
+        const val GCM_TAG_BITS = 128
+    }
+}
+
+internal interface EncryptedDbHandle {
+    fun execSQL(sql: String)
+    fun insertReplace(table: String, values: ContentValues)
+    fun update(table: String, values: ContentValues, whereClause: String, whereArgs: Array<String>)
+    fun delete(table: String, whereClause: String?, whereArgs: Array<String>?)
+    fun rawQuery(sql: String): Cursor?
+    fun beginTransaction()
+    fun setTransactionSuccessful()
+    fun endTransaction()
+}
+
+private class SqlCipherDbHandle(
+    private val db: SQLiteDatabase
+) : EncryptedDbHandle {
+    override fun execSQL(sql: String) = db.execSQL(sql)
+    override fun insertReplace(table: String, values: ContentValues) {
+        db.insertWithOnConflict(table, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+    override fun update(table: String, values: ContentValues, whereClause: String, whereArgs: Array<String>) {
+        db.update(table, values, whereClause, whereArgs)
+    }
+    override fun delete(table: String, whereClause: String?, whereArgs: Array<String>?) {
+        db.delete(table, whereClause, whereArgs)
+    }
+    override fun rawQuery(sql: String): Cursor? = db.rawQuery(sql, null)
+    override fun beginTransaction() = db.beginTransaction()
+    override fun setTransactionSuccessful() = db.setTransactionSuccessful()
+    override fun endTransaction() = db.endTransaction()
+}
+
+internal interface SqlCipherDriver {
+    fun loadNativeLibrary()
+    fun openOrCreate(dbFile: File, passphrase: ByteArray): EncryptedDbHandle
+}
+
+internal object DefaultSqlCipherDriver : SqlCipherDriver {
+    override fun loadNativeLibrary() {
+        System.loadLibrary("sqlcipher")
+    }
+
+    override fun openOrCreate(dbFile: File, passphrase: ByteArray): EncryptedDbHandle {
+        val db = SQLiteDatabase.openOrCreateDatabase(
+            dbFile.absolutePath,
+            passphrase,
+            null,
+            null
+        )
+        return SqlCipherDbHandle(db)
+    }
+}
+
+/**
+ * FR-05 & FR-06: Fail-Closed On-Device Encrypted Audit Log & Telemetry Database.
+ *
+ * Security guarantees:
+ * 1. Uses SQLCipher 256-bit AES exclusively — never silently downgrades to plaintext SQLite.
+ * 2. Distinguishes transient Keystore failures (retries without touching keys/DB) from
+ *    permanent key loss (intentionally deletes unreadable DB + rotates key into a fresh encrypted DB).
+ * 3. Wipes raw passphrase `ByteArray`s from RAM immediately (`passphrase.fill(0)`) after opening SQLCipher.
+ * 4. Serializes DB initialization and mutations with a coroutine [Mutex] and atomic SQL transactions.
+ */
+class EncryptedAuditDatabase internal constructor(
+    private val dbFileProvider: () -> File,
+    private val keyManager: DatabaseKeyManager,
+    private val sqlCipherDriver: SqlCipherDriver = DefaultSqlCipherDriver,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val transientRetryDelaysMs: List<Long> = listOf(150L, 300L)
 ) : AuditLogDataSource {
+
+    constructor(
+        context: Context,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ) : this(
+        dbFileProvider = { context.getDatabasePath(ENCRYPTED_DB_NAME) },
+        keyManager = AndroidKeystoreDatabaseKeyManager(context),
+        sqlCipherDriver = DefaultSqlCipherDriver,
+        ioDispatcher = ioDispatcher
+    )
 
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
+
+    private val dbMutex = Mutex()
+    private var cipherDb: EncryptedDbHandle? = null
+
+    private val _securityState = MutableStateFlow<DatabaseSecurityState>(DatabaseSecurityState.Uninitialized)
+    val securityStateFlow: StateFlow<DatabaseSecurityState> = _securityState.asStateFlow()
 
     private val _historyState = MutableStateFlow<List<AuditVerdict>>(emptyList())
     override val historyFlow: Flow<List<AuditVerdict>> = _historyState
@@ -78,180 +334,223 @@ class EncryptedAuditDatabase(
     override val telemetryQueueFlow: Flow<List<TelemetryEvent>> = _telemetryState
         .onStart { ensureInitialized() }
 
-    init {
-        CoroutineScope(SupervisorJob() + ioDispatcher).launch {
-            ensureInitialized()
+    internal suspend fun ensureInitialized(): EncryptedDbHandle = withContext(ioDispatcher) {
+        cipherDb?.let { return@withContext it }
+
+        dbMutex.withLock {
+            cipherDb?.let { return@withLock it }
+
+            // Fail loudly if native libsqlcipher.so cannot be loaded — never downgrade to plaintext.
+            try {
+                sqlCipherDriver.loadNativeLibrary()
+            } catch (e: UnsatisfiedLinkError) {
+                val msg = "SQLCipher native library failed to load; refusing plaintext fallback."
+                logError(msg, e)
+                _securityState.value = DatabaseSecurityState.LockedError(msg)
+                throw EncryptedDatabaseException(msg, e)
+            }
+
+            val dbFile = dbFileProvider()
+            dbFile.parentFile?.mkdirs()
+
+            val db = openEncryptedWithSafeRecovery(dbFile)
+            db.execSQL(CREATE_AUDIT_TABLE_SQL)
+            db.execSQL(CREATE_TELEMETRY_TABLE_SQL)
+            cipherDb = db
+
+            if (_securityState.value !is DatabaseSecurityState.ResetAfterKeyLoss) {
+                _securityState.value = DatabaseSecurityState.EncryptedReady
+            }
+            refreshHistoryCacheLocked(db)
+            refreshTelemetryCacheLocked(db)
+            db
         }
     }
 
-    @Volatile
-    private var initialized = false
-    private var useSqlCipher = false
-    private var cipherDb: net.zetetic.database.sqlcipher.SQLiteDatabase? = null
-    private var fallbackDb: SQLiteDatabase? = null
+    private suspend fun openEncryptedWithSafeRecovery(dbFile: File): EncryptedDbHandle {
+        val totalAttempts = transientRetryDelaysMs.size + 1
+        var lastTransient: TransientKeystoreException? = null
 
-    private suspend fun ensureInitialized() = withContext(ioDispatcher) {
-        if (initialized) return@withContext
-        synchronized(this@EncryptedAuditDatabase) {
-            if (initialized) return@synchronized
-            val dbFile: File = context.getDatabasePath("biteguard_encrypted_audit.db")
-            dbFile.parentFile?.mkdirs()
-
+        for (attempt in 0 until totalAttempts) {
             try {
-                System.loadLibrary("sqlcipher")
-                val passphrase = getOrCreateDatabasePassphrase()
-                val db = net.zetetic.database.sqlcipher.SQLiteDatabase.openOrCreateDatabase(
-                    dbFile.absolutePath,
-                    passphrase,
-                    null,
-                    null
-                )
-                db.execSQL(CREATE_AUDIT_TABLE_SQL)
-                db.execSQL(CREATE_TELEMETRY_TABLE_SQL)
-                cipherDb = db
-                useSqlCipher = true
-            } catch (_: Throwable) {
-                val fallbackFile = context.getDatabasePath("biteguard_local_audit.db")
-                val db = SQLiteDatabase.openOrCreateDatabase(fallbackFile, null)
-                db.execSQL(CREATE_AUDIT_TABLE_SQL)
-                db.execSQL(CREATE_TELEMETRY_TABLE_SQL)
-                fallbackDb = db
-                useSqlCipher = false
+                val passphrase = keyManager.getOrCreatePassphrase()
+                return openAndWipePassphrase(dbFile, passphrase)
+            } catch (transient: TransientKeystoreException) {
+                lastTransient = transient
+                logWarn("Transient Keystore error on attempt ${attempt + 1}/$totalAttempts: ${transient.message}")
+                if (attempt < transientRetryDelaysMs.size) {
+                    delay(transientRetryDelaysMs[attempt])
+                }
+            } catch (permanent: PermanentKeystoreInvalidationException) {
+                logError("Permanent Keystore invalidation detected; resetting unreadable encrypted DB.", permanent)
+                return recoverFromPermanentKeyLoss(dbFile, permanent.message ?: "Master key invalidated")
+            } catch (t: Throwable) {
+                // Do not delete user data or downgrade on unexpected errors; fail closed.
+                val msg = "Unable to open encrypted SQLCipher database: ${t.message}"
+                logError(msg, t)
+                _securityState.value = DatabaseSecurityState.LockedError(msg)
+                throw EncryptedDatabaseException(msg, t)
             }
+        }
 
-            initialized = true
-            refreshMemoryCachesSync()
+        val msg = "Encrypted database temporarily locked after $totalAttempts Keystore attempts."
+        logError(msg, lastTransient)
+        _securityState.value = DatabaseSecurityState.LockedError(msg)
+        throw EncryptedDatabaseException(msg, lastTransient)
+    }
+
+    private fun recoverFromPermanentKeyLoss(dbFile: File, reason: String): EncryptedDbHandle {
+        deleteDatabaseAndSidecars(dbFile)
+        val freshPassphrase = try {
+            keyManager.rotatePassphrase()
+        } catch (t: Throwable) {
+            val msg = "Failed to rotate encryption key after permanent key loss."
+            logError(msg, t)
+            _securityState.value = DatabaseSecurityState.LockedError(msg)
+            throw EncryptedDatabaseException(msg, t)
+        }
+
+        val db = try {
+            openAndWipePassphrase(dbFile, freshPassphrase)
+        } catch (t: Throwable) {
+            val msg = "Failed to open fresh encrypted SQLCipher database after key rotation."
+            logError(msg, t)
+            _securityState.value = DatabaseSecurityState.LockedError(msg)
+            throw EncryptedDatabaseException(msg, t)
+        }
+
+        _securityState.value = DatabaseSecurityState.ResetAfterKeyLoss(reason)
+        return db
+    }
+
+    private fun openAndWipePassphrase(dbFile: File, passphrase: ByteArray): EncryptedDbHandle {
+        return try {
+            sqlCipherDriver.openOrCreate(dbFile, passphrase)
+        } finally {
+            passphrase.fill(0)
+        }
+    }
+
+    private fun deleteDatabaseAndSidecars(dbFile: File) {
+        val files = listOf(
+            dbFile,
+            File("${dbFile.path}-journal"),
+            File("${dbFile.path}-wal"),
+            File("${dbFile.path}-shm")
+        )
+        files.forEach { file ->
+            if (file.exists()) {
+                file.delete()
+            }
         }
     }
 
     override suspend fun insertVerdict(verdict: AuditVerdict) = withContext(ioDispatcher) {
-        ensureInitialized()
-        val flagsJson = json.encodeToString(
-            verdict.flaggedIngredients.map {
-                SerializableFlaggedIngredient(it.name, it.riskReason, it.severity.name)
+        val db = ensureInitialized()
+        dbMutex.withLock {
+            val flagsJson = json.encodeToString(
+                verdict.flaggedIngredients.map {
+                    SerializableFlaggedIngredient(it.name, it.riskReason, it.severity.name)
+                }
+            )
+            val values = ContentValues().apply {
+                put("id", verdict.id)
+                put("safety_level", verdict.safetyLevel.name)
+                put("summary", verdict.summary)
+                put("flagged_json", flagsJson)
+                put("raw_text", verdict.rawExtractedText)
+                put("timestamp_ms", verdict.timestamp.toEpochMilli())
+                put("is_offline", if (verdict.isOfflineFallback) 1 else 0)
+                put("product_name", verdict.productName)
+                put("thumbnail_blob", verdict.snapshotThumbnailBytes)
+                put("ttft_ms", verdict.ttftMs)
+                put("total_duration_ms", verdict.totalStreamDurationMs)
+                put("user_feedback", verdict.userFeedback?.name)
             }
-        )
-        val values = ContentValues().apply {
-            put("id", verdict.id)
-            put("safety_level", verdict.safetyLevel.name)
-            put("summary", verdict.summary)
-            put("flagged_json", flagsJson)
-            put("raw_text", verdict.rawExtractedText)
-            put("timestamp_ms", verdict.timestamp.toEpochMilli())
-            put("is_offline", if (verdict.isOfflineFallback) 1 else 0)
-            put("product_name", verdict.productName)
-            put("thumbnail_blob", verdict.snapshotThumbnailBytes)
-            put("ttft_ms", verdict.ttftMs)
-            put("total_duration_ms", verdict.totalStreamDurationMs)
-            put("user_feedback", verdict.userFeedback?.name)
-        }
 
-        if (useSqlCipher) {
-            cipherDb?.insertWithOnConflict(
-                "audit_verdicts",
-                null,
-                values,
-                net.zetetic.database.sqlcipher.SQLiteDatabase.CONFLICT_REPLACE
-            )
-        } else {
-            fallbackDb?.insertWithOnConflict(
-                "audit_verdicts",
-                null,
-                values,
-                SQLiteDatabase.CONFLICT_REPLACE
-            )
+            db.insertReplace("audit_verdicts", values)
+            refreshHistoryCacheLocked(db)
         }
-        refreshMemoryCachesSync()
     }
 
     override suspend fun updateVerdictFeedback(verdictId: String, feedback: UserFeedback) =
         withContext(ioDispatcher) {
-            ensureInitialized()
-            val values = ContentValues().apply {
-                put("user_feedback", feedback.name)
+            val db = ensureInitialized()
+            dbMutex.withLock {
+                val values = ContentValues().apply {
+                    put("user_feedback", feedback.name)
+                }
+                db.update("audit_verdicts", values, "id = ?", arrayOf(verdictId))
+                refreshHistoryCacheLocked(db)
             }
-            if (useSqlCipher) {
-                cipherDb?.update("audit_verdicts", values, "id = ?", arrayOf(verdictId))
-            } else {
-                fallbackDb?.update("audit_verdicts", values, "id = ?", arrayOf(verdictId))
-            }
-            refreshMemoryCachesSync()
         }
 
     override suspend fun clearHistory() = withContext(ioDispatcher) {
-        ensureInitialized()
-        if (useSqlCipher) {
-            cipherDb?.delete("audit_verdicts", null, null)
-        } else {
-            fallbackDb?.delete("audit_verdicts", null, null)
+        val db = ensureInitialized()
+        dbMutex.withLock {
+            db.delete("audit_verdicts", null, null)
+            refreshHistoryCacheLocked(db)
         }
-        refreshMemoryCachesSync()
     }
 
     override suspend fun deleteVerdicts(ids: List<String>) = withContext(ioDispatcher) {
         if (ids.isEmpty()) return@withContext
-        ensureInitialized()
-        val inClause = ids.joinToString(",") { "?" }
-        val args = ids.toTypedArray()
-        if (useSqlCipher) {
-            cipherDb?.delete("audit_verdicts", "id IN ($inClause)", args)
-        } else {
-            fallbackDb?.delete("audit_verdicts", "id IN ($inClause)", args)
+        val db = ensureInitialized()
+        dbMutex.withLock {
+            db.beginTransaction()
+            try {
+                ids.chunked(SQLITE_MAX_BIND_ARGS).forEach { batch ->
+                    val inClause = batch.joinToString(",") { "?" }
+                    db.delete("audit_verdicts", "id IN ($inClause)", batch.toTypedArray())
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            refreshHistoryCacheLocked(db)
         }
-        refreshMemoryCachesSync()
     }
 
     override suspend fun enqueueTelemetry(event: TelemetryEvent) = withContext(ioDispatcher) {
-        ensureInitialized()
-        val values = ContentValues().apply {
-            put("id", event.id)
-            put("prompt_execution_id", event.promptExecutionId)
-            put("ttft_ms", event.ttftMs)
-            put("total_duration_ms", event.totalStreamDurationMs)
-            put("rating", event.rating.name)
-            put("is_offline", if (event.isOfflineFallback) 1 else 0)
-            put("timestamp_ms", event.timestamp.toEpochMilli())
-            put("synced", if (event.synced) 1 else 0)
+        val db = ensureInitialized()
+        dbMutex.withLock {
+            val values = ContentValues().apply {
+                put("id", event.id)
+                put("prompt_execution_id", event.promptExecutionId)
+                put("ttft_ms", event.ttftMs)
+                put("total_duration_ms", event.totalStreamDurationMs)
+                put("rating", event.rating.name)
+                put("is_offline", if (event.isOfflineFallback) 1 else 0)
+                put("timestamp_ms", event.timestamp.toEpochMilli())
+                put("synced", if (event.synced) 1 else 0)
+            }
+            db.insertReplace("telemetry_events", values)
+            refreshTelemetryCacheLocked(db)
         }
-        if (useSqlCipher) {
-            cipherDb?.insertWithOnConflict(
-                "telemetry_events",
-                null,
-                values,
-                net.zetetic.database.sqlcipher.SQLiteDatabase.CONFLICT_REPLACE
-            )
-        } else {
-            fallbackDb?.insertWithOnConflict(
-                "telemetry_events",
-                null,
-                values,
-                SQLiteDatabase.CONFLICT_REPLACE
-            )
-        }
-        refreshMemoryCachesSync()
     }
 
     override suspend fun markTelemetrySynced(ids: List<String>) = withContext(ioDispatcher) {
         if (ids.isEmpty()) return@withContext
-        ensureInitialized()
-        val values = ContentValues().apply { put("synced", 1) }
-        for (id in ids) {
-            if (useSqlCipher) {
-                cipherDb?.update("telemetry_events", values, "id = ?", arrayOf(id))
-            } else {
-                fallbackDb?.update("telemetry_events", values, "id = ?", arrayOf(id))
+        val db = ensureInitialized()
+        dbMutex.withLock {
+            val values = ContentValues().apply { put("synced", 1) }
+            db.beginTransaction()
+            try {
+                ids.chunked(SQLITE_MAX_BIND_ARGS).forEach { batch ->
+                    val inClause = batch.joinToString(",") { "?" }
+                    db.update("telemetry_events", values, "id IN ($inClause)", batch.toTypedArray())
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
+            refreshTelemetryCacheLocked(db)
         }
-        refreshMemoryCachesSync()
     }
 
-    private fun refreshMemoryCachesSync() {
+    private fun refreshHistoryCacheLocked(db: EncryptedDbHandle) {
         val loadedVerdicts = mutableListOf<AuditVerdict>()
-        val cursor = if (useSqlCipher) {
-            cipherDb?.rawQuery("SELECT * FROM audit_verdicts ORDER BY timestamp_ms DESC", null)
-        } else {
-            fallbackDb?.rawQuery("SELECT * FROM audit_verdicts ORDER BY timestamp_ms DESC", null)
-        }
+        val cursor = db.rawQuery("SELECT * FROM audit_verdicts ORDER BY timestamp_ms DESC")
 
         cursor?.use { c ->
             val idIdx = c.getColumnIndexOrThrow("id")
@@ -304,13 +603,11 @@ class EncryptedAuditDatabase(
             }
         }
         _historyState.value = loadedVerdicts
+    }
 
+    private fun refreshTelemetryCacheLocked(db: EncryptedDbHandle) {
         val loadedTelemetry = mutableListOf<TelemetryEvent>()
-        val tCursor = if (useSqlCipher) {
-            cipherDb?.rawQuery("SELECT * FROM telemetry_events ORDER BY timestamp_ms DESC", null)
-        } else {
-            fallbackDb?.rawQuery("SELECT * FROM telemetry_events ORDER BY timestamp_ms DESC", null)
-        }
+        val tCursor = db.rawQuery("SELECT * FROM telemetry_events ORDER BY timestamp_ms DESC")
         tCursor?.use { c ->
             val idIdx = c.getColumnIndexOrThrow("id")
             val promptIdx = c.getColumnIndexOrThrow("prompt_execution_id")
@@ -340,62 +637,23 @@ class EncryptedAuditDatabase(
         _telemetryState.value = loadedTelemetry
     }
 
-    private fun getOrCreateDatabasePassphrase(): ByteArray {
-        val prefs = context.getSharedPreferences("biteguard_keystore_prefs", Context.MODE_PRIVATE)
-        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val alias = "biteguard_db_master_key"
+    companion object {
+        private const val TAG = "BiteGuardAI_EncryptedDB"
+        private const val ENCRYPTED_DB_NAME = "biteguard_encrypted_audit.db"
+        private const val SQLITE_MAX_BIND_ARGS = 500
 
-        if (!keyStore.containsAlias(alias)) {
-            val keyGenerator = KeyGenerator.getInstance(
-                KeyProperties.KEY_ALGORITHM_AES,
-                "AndroidKeyStore"
-            )
-            keyGenerator.init(
-                KeyGenParameterSpec.Builder(
-                    alias,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-                )
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build()
-            )
-            keyGenerator.generateKey()
-        }
-
-        val secretKey = keyStore.getKey(alias, null) as SecretKey
-        val existingCiphertext = prefs.getString("enc_db_passphrase", null)
-        val existingIv = prefs.getString("enc_db_iv", null)
-
-        if (existingCiphertext != null && existingIv != null) {
-            return runCatching {
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                val ivBytes = Base64.decode(existingIv, Base64.NO_WRAP)
-                cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, ivBytes))
-                cipher.doFinal(Base64.decode(existingCiphertext, Base64.NO_WRAP))
-            }.getOrElse {
-                generateAndStoreNewPassphrase(secretKey, prefs)
+        private fun logWarn(message: String) {
+            if (BuildConfig.DEBUG) {
+                runCatching { Log.w(TAG, message) }
             }
         }
-        return generateAndStoreNewPassphrase(secretKey, prefs)
-    }
 
-    private fun generateAndStoreNewPassphrase(
-        secretKey: SecretKey,
-        prefs: android.content.SharedPreferences
-    ): ByteArray {
-        val rawPassphrase = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
-        val encrypted = cipher.doFinal(rawPassphrase)
-        prefs.edit()
-            .putString("enc_db_passphrase", Base64.encodeToString(encrypted, Base64.NO_WRAP))
-            .putString("enc_db_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
-            .apply()
-        return rawPassphrase
-    }
+        private fun logError(message: String, throwable: Throwable? = null) {
+            runCatching {
+                if (throwable != null) Log.e(TAG, message, throwable) else Log.e(TAG, message)
+            }
+        }
 
-    companion object {
         private const val CREATE_AUDIT_TABLE_SQL = """
             CREATE TABLE IF NOT EXISTS audit_verdicts (
                 id TEXT PRIMARY KEY NOT NULL,
